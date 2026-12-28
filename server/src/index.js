@@ -27,9 +27,15 @@ app.use(cors({ origin: (requestOrigin, callback) => {
   return callback(new Error("Origin not allowed"));
 }, credentials: true, methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"], allowedHeaders: ["Content-Type", "Authorization"] }));
 app.use(express.json({ limit: "600kb", strict: true }));
+// Render sits behind Cloudflare, which sets cf-connecting-ip to the visitor's address.
+const clientIp = (headers, fallback) => (process.env.RENDER && (headers["cf-connecting-ip"] || String(headers["x-forwarded-for"] || "").split(",")[0].trim())) || fallback || "unknown";
+const ipHash = ip => crypto.createHmac("sha256", process.env.JWT_SECRET || "local-dev").update(ip).digest("hex");
+const bannedUntil = hash => db.prepare("SELECT until FROM ip_bans WHERE ip_hash=? AND until > ?").get(hash, new Date().toISOString())?.until;
+const byIp = req => ipHash(clientIp(req.headers, req.ip));
+const guests = new Map(); // guest id -> { ip, name }, kept so a partner who left can still be reported
 const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "Too many attempts. Please wait 15 minutes and try again." } });
-const apiLimiter = rateLimit({ windowMs: 60 * 1000, limit: 60, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "Too many requests. Please slow down." } });
-const reportLimiter = rateLimit({ windowMs: 60 * 60 * 1000, limit: 5, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "Report limit reached. Please try again later." } });
+const apiLimiter = rateLimit({ windowMs: 60 * 1000, limit: 60, keyGenerator: byIp, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "Too many requests. Please slow down." } });
+const reportLimiter = rateLimit({ windowMs: 60 * 60 * 1000, limit: 5, keyGenerator: byIp, standardHeaders: "draft-7", legacyHeaders: false, message: { error: "Report limit reached. Please try again later." } });
 app.use("/api", apiLimiter);
 
 const cleanUser = (u) => ({
@@ -102,14 +108,13 @@ app.get("/api/me", authRequired, (req, res) => res.json({ user: cleanUser(req.us
 app.get("/api/admin/overview", adminTokenRequired, (_req, res) => {
   const users = db.prepare("SELECT COUNT(*) AS count FROM users").get().count;
   const openReports = db.prepare("SELECT COUNT(*) AS count FROM reports WHERE status IN ('open','needs_confirmation')").get().count;
-  const suspended = db.prepare("SELECT COUNT(*) AS count FROM users WHERE suspended_until IS NOT NULL AND suspended_until > datetime('now')").get().count;
+  const suspended = db.prepare("SELECT COUNT(*) AS count FROM ip_bans WHERE until > ?").get(new Date().toISOString()).count;
   res.json({ users, openReports, suspended });
 });
 app.get("/api/admin/reports", adminTokenRequired, (_req, res) => {
-  const reports = db.prepare(`SELECT r.id,r.reporter_id,r.reported_id,r.reason,r.details,r.evidence_file,r.status,r.created_at,
-    reporter.username AS reporter_username, reported.username AS reported_username, reported.email AS reported_email
-    FROM reports r JOIN users reporter ON reporter.id=r.reporter_id JOIN users reported ON reported.id=r.reported_id
-    ORDER BY CASE r.status WHEN 'needs_confirmation' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, r.created_at DESC LIMIT 200`).all();
+  const reports = db.prepare(`SELECT id,reporter_id,reported_id,reason,details,evidence_file,status,created_at,
+    'Guest' AS reporter_username, COALESCE(reported_name,'Guest') AS reported_username FROM reports
+    ORDER BY CASE status WHEN 'needs_confirmation' THEN 0 WHEN 'open' THEN 1 ELSE 2 END, created_at DESC LIMIT 200`).all();
   res.json({ reports: reports.map(({evidence_file,...r}) => ({...r, hasEvidence: !!evidence_file})) });
 });
 app.get("/api/admin/reports/:id/evidence", adminTokenRequired, (req, res) => {
@@ -123,13 +128,15 @@ app.get("/api/admin/reports/:id/evidence", adminTokenRequired, (req, res) => {
 app.post("/api/admin/reports/:id/resolve", adminTokenRequired, (req, res) => {
   const id = Number(req.params.id); const action = req.body?.action;
   if (!Number.isSafeInteger(id) || !['dismiss','confirm-ban'].includes(action)) return res.status(400).json({error:'Invalid review action.'});
-  const report = db.prepare('SELECT reported_id FROM reports WHERE id=?').get(id);
+  const report = db.prepare('SELECT reported_id, reported_ip FROM reports WHERE id=?').get(id);
   if (!report) return res.status(404).json({error:'Report not found.'});
-  const tx = db.transaction(() => {
-    db.prepare("UPDATE reports SET status=?, reviewed_at=CURRENT_TIMESTAMP WHERE id=?").run(action === 'confirm-ban' ? 'actioned' : 'dismissed', id);
-    if (action === 'confirm-ban') db.prepare("UPDATE users SET suspended_until='9999-12-31T23:59:59.999Z' WHERE id=?").run(report.reported_id);
-    else db.prepare("UPDATE users SET suspended_until=NULL WHERE id=? AND suspended_until IS NOT NULL AND suspended_until < '9999-01-01'").run(report.reported_id);
-  }); tx(); if (action === 'confirm-ban') kick(report.reported_id, 'Your account has been banned.'); res.json({ok:true, action});
+  db.prepare("UPDATE reports SET status=?, reviewed_at=CURRENT_TIMESTAMP WHERE id=?").run(action === 'confirm-ban' ? 'actioned' : 'dismissed', id);
+  if (action === 'confirm-ban' && report.reported_ip) {
+    const until = new Date(Date.now() + 7 * 86400000).toISOString(); // one week
+    db.prepare("INSERT INTO ip_bans (ip_hash,until) VALUES (?,?) ON CONFLICT(ip_hash) DO UPDATE SET until=excluded.until").run(report.reported_ip, until);
+    for (const [socketId, u] of online) if (u.ip === report.reported_ip) kick(u.id, 'You are banned for one week for breaking the rules.');
+  }
+  res.json({ok:true, action});
 });
 app.post("/api/admin/users/:id/unsuspend", adminTokenRequired, (req,res)=>{ const id=Number(req.params.id); if(!Number.isSafeInteger(id)) return res.status(400).json({error:'Invalid user.'}); db.prepare('UPDATE users SET suspended_until=NULL WHERE id=?').run(id); res.json({ok:true}); });
 
@@ -157,6 +164,9 @@ app.post("/api/safety/report", reportLimiter, (req, res) => {
   const details = String(req.body.details || "").slice(0,1000);
   if (!Number.isInteger(target) || target >= 0 || !validText(reason,80))
     return res.status(400).json({ error: "Choose a valid report reason." });
+  const me = online.get(String(req.body.socketId || ""));
+  if (!me || !recent.get(me.id)?.has(target) || !guests.has(target))
+    return res.status(403).json({ error: "You can only report someone you were matched with." });
   const evidence = typeof req.body.evidence === "string" ? req.body.evidence : "";
   let evidenceFile = null;
   if (evidence) {
@@ -169,8 +179,8 @@ app.post("/api/safety/report", reportLimiter, (req, res) => {
   }
   const highRisk = /sexual|nudity|underage|threats/i.test(reason);
   const tx = db.transaction(() => {
-    db.prepare("INSERT INTO reports (reporter_id,reported_id,reason,details,evidence_file,status) VALUES (?,?,?,?,?,?)")
-      .run(0, target, reason, details, evidenceFile, highRisk ? 'needs_confirmation' : 'open');
+    db.prepare("INSERT INTO reports (reporter_id,reported_id,reason,details,evidence_file,status,reported_ip,reported_name) VALUES (?,?,?,?,?,?,?,?)")
+      .run(0, target, reason, details, evidenceFile, highRisk ? 'needs_confirmation' : 'open', guests.get(target).ip, guests.get(target).name);
   }); tx();
   if (highRisk) kick(target, 'Your account is temporarily restricted while a safety report is reviewed.');
   res.json({ ok: true, temporarySafetyHold: highRisk });
@@ -235,8 +245,8 @@ const skips = new Map(); // userId -> { count, since }
 function skipsUsed(userId) { const e = skips.get(userId); return e && Date.now() - e.since < 86400000 ? e.count : 0; }
 function countSkip(socket) {
   if (!partners.has(socket.id)) return; // only leaving a live match counts
-  const count = skipsUsed(socket.user.id);
-  skips.set(socket.user.id, { count: count + 1, since: count ? skips.get(socket.user.id).since : Date.now() });
+  const count = skipsUsed(socket.user.ip);
+  skips.set(socket.user.ip, { count: count + 1, since: count ? skips.get(socket.user.ip).since : Date.now() });
 }
 function scheduleMatch(socket, filters) {
   leaveQueue(socket.id);
@@ -258,6 +268,11 @@ io.use((socket, next) => {
     suspended_until: null
   };
   if (user.suspended_until && new Date(user.suspended_until).getTime() > Date.now()) return next(new Error("Account restricted"));
+  user.ip = ipHash(clientIp(socket.handshake.headers, socket.handshake.address));
+  const until = bannedUntil(user.ip);
+  if (until) return next(new Error(`You are banned until ${new Date(until).toUTCString()} for breaking the rules.`));
+  guests.set(user.id, { ip: user.ip, name: user.username });
+  if (guests.size > 20000) guests.delete(guests.keys().next().value);
   socket.user = user;
   next();
 });

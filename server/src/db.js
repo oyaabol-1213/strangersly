@@ -46,4 +46,8 @@ if (!userColumns.includes('language')) db.exec("ALTER TABLE users ADD COLUMN lan
 if (!userColumns.includes('suspended_until')) db.exec('ALTER TABLE users ADD COLUMN suspended_until TEXT');
 if (!userColumns.includes('suspended_until')) db.exec('ALTER TABLE users ADD COLUMN suspended_until TEXT');
 
+if (!reportColumns.includes('reported_ip')) db.exec('ALTER TABLE reports ADD COLUMN reported_ip TEXT');
+if (!reportColumns.includes('reported_name')) db.exec('ALTER TABLE reports ADD COLUMN reported_name TEXT');
+db.exec('CREATE TABLE IF NOT EXISTS ip_bans (ip_hash TEXT PRIMARY KEY, until TEXT NOT NULL)');
+
 export default db;
